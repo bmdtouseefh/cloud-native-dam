@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RDS Audit Logs: Reporting and Alerting Design</title>
+<meta name="claude:search" content="System design for a resilient AWS pipeline that streams Amazon RDS audit logs from CloudWatch Logs into Kinesis, then splits into a reporting path (Firehose, S3 CSV, Glue and Athena) and a real-time alerting path (Lambda with exclusion rules to a SIEM or pager). Includes diagram, failure modes and replay runbook.">
+<style>
+:root{--bg:#fafaf8;--fg:#1f2328;--mut:#5d6570;--card:#fff;--bd:#dcdad3;--aws:#c76a00;--al:#b3261e;--code:#f1f0ec;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#15171a;--fg:#e8e6e1;--mut:#9aa0a8;--card:#1e2125;--bd:#33373d;--aws:#ffa94d;--al:#ff8a80;--code:#25282d}}
+:root[data-theme="dark"]{--bg:#15171a;--fg:#e8e6e1;--mut:#9aa0a8;--card:#1e2125;--bd:#33373d;--aws:#ffa94d;--al:#ff8a80;--code:#25282d}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:980px;margin:0 auto;padding:24px 18px 60px}
+h1{font-size:1.8rem;margin:.2em 0}h2{font-size:1.25rem;margin:2em 0 .5em;border-bottom:1px solid var(--bd);padding-bottom:.3em}
+.lead{color:var(--mut)}
+.scroll{overflow-x:auto;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:8px}
+table{border-collapse:collapse;width:100%;min-width:620px;font-size:.92rem}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--bd);vertical-align:top}th{color:var(--mut)}
+pre{background:var(--code);border:1px solid var(--bd);border-radius:8px;padding:12px;overflow-x:auto;font-size:.82rem;line-height:1.5}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.88em}
+svg text{fill:var(--fg);font:12px -apple-system,"Segoe UI",sans-serif}
+.n rect{fill:var(--card);stroke:var(--aws);stroke-width:1.5}.n.a rect{stroke:var(--al)}.n.f rect{stroke:var(--mut);stroke-dasharray:4 3}
+.ar{stroke:var(--mut);stroke-width:1.5;fill:none}.ar.d{stroke-dasharray:4 3}
+.lbl{fill:var(--mut)!important;font-size:11px!important}
+</style>
+</head>
+<body>
+<main>
+<h1>RDS Audit Logs: Reporting and Alerting</h1>
+<p class="lead">One ingest path, two consumers: a durable S3 data lake for monthly reports (Athena) and a real-time filtered path for security alerts (SIEM / pager).</p>
+
+<h2>1. Goals</h2>
+<ul>
+<li><b>Complete audit trail</b> in S3, replayable, tamper-resistant.</li>
+<li><b>Real-time alerts</b> (seconds) on DML/DDL, with mandatory exclusions so the SIEM gets only relevant events.</li>
+<li><b>Monthly reporting</b> via scheduled Athena queries. No warehouse, no load step. A warehouse (Snowflake, Redshift) can be added later if interactive demand appears.</li>
+</ul>
+
+<h2>2. Architecture</h2>
+<div class="scroll">
+<svg viewBox="0 0 1110 420" width="1110" style="min-width:1050px;display:block" role="img" aria-label="Architecture diagram">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--mut)"/></marker></defs>
+<text x="20" y="116" class="lbl">Ingest (shared)</text>
+<g class="n"><rect x="20" y="130" width="130" height="56" rx="8"/><text x="85" y="154" text-anchor="middle">RDS instances</text><text x="85" y="170" text-anchor="middle" class="lbl">audit log export</text></g>
+<g class="n"><rect x="175" y="130" width="130" height="56" rx="8"/><text x="240" y="154" text-anchor="middle">CloudWatch Logs</text><text x="240" y="170" text-anchor="middle" class="lbl">retention 30d+</text></g>
+<g class="n"><rect x="330" y="130" width="130" height="56" rx="8"/><text x="395" y="154" text-anchor="middle">Subscription</text><text x="395" y="170" text-anchor="middle" class="lbl">Filter (all events)</text></g>
+<g class="n"><rect x="485" y="130" width="130" height="56" rx="8"/><text x="550" y="154" text-anchor="middle">Kinesis Stream</text><text x="550" y="170" text-anchor="middle" class="lbl">7d retention, replay</text></g>
+<path class="ar" marker-end="url(#a)" d="M150 158H175M305 158H330M460 158H485"/>
+<text x="660" y="14" class="lbl">Reporting path (minutes, cheap)</text>
+<g class="n"><rect x="660" y="20" width="130" height="56" rx="8"/><text x="725" y="44" text-anchor="middle">Firehose</text><text x="725" y="60" text-anchor="middle" class="lbl">calls Lambda: CSV</text></g>
+<g class="n"><rect x="810" y="20" width="130" height="56" rx="8"/><text x="875" y="44" text-anchor="middle">S3 data lake</text><text x="875" y="60" text-anchor="middle" class="lbl">csv.gz, Object Lock</text></g>
+<g class="n"><rect x="810" y="100" width="130" height="56" rx="8"/><text x="875" y="124" text-anchor="middle">Glue + Athena</text><text x="875" y="140" text-anchor="middle" class="lbl">catalog + SQL</text></g>
+<g class="n"><rect x="810" y="176" width="130" height="56" rx="8"/><text x="875" y="200" text-anchor="middle">Admin UI + API</text><text x="875" y="216" text-anchor="middle" class="lbl">Fargate + ALB</text></g>
+<path class="ar" marker-end="url(#a)" d="M615 150H635V48H660M790 48H810M875 76V100"/>
+<text x="660" y="256" class="lbl">Alert path (seconds)</text>
+<g class="n a"><rect x="660" y="270" width="130" height="56" rx="8"/><text x="725" y="294" text-anchor="middle">Alert Lambda</text><text x="725" y="310" text-anchor="middle" class="lbl">decode + exclusions</text></g>
+<g class="n a"><rect x="660" y="355" width="130" height="56" rx="8"/><text x="725" y="379" text-anchor="middle">SIEM / Pager</text><text x="725" y="395" text-anchor="middle" class="lbl">matches only</text></g>
+<g class="n f"><rect x="810" y="355" width="130" height="56" rx="8"/><text x="875" y="379" text-anchor="middle">S3 failure store</text><text x="875" y="395" text-anchor="middle" class="lbl">full events + reason</text></g>
+<g class="n"><rect x="810" y="270" width="130" height="56" rx="8"/><text x="875" y="294" text-anchor="middle">DynamoDB</text><text x="875" y="310" text-anchor="middle" class="lbl">config, rules, history</text></g>
+<g class="n"><rect x="960" y="100" width="130" height="56" rx="8"/><text x="1025" y="124" text-anchor="middle">Cognito</text><text x="1025" y="140" text-anchor="middle" class="lbl">SSO, roles, MFA</text></g>
+<path class="ar" marker-end="url(#a)" d="M615 166H635V298H660M725 326V355"/>
+
+<text x="175" y="26" class="lbl">EC2 / on-prem sources</text>
+<g class="n"><rect x="175" y="40" width="130" height="56" rx="8"/><text x="240" y="64" text-anchor="middle">CloudWatch agent</text><text x="240" y="80" text-anchor="middle" class="lbl">to log group</text></g>
+<g class="n"><rect x="660" y="176" width="130" height="56" rx="8"/><text x="725" y="200" text-anchor="middle">S3 reports</text><text x="725" y="216" text-anchor="middle" class="lbl">Object Lock, retention</text></g>
+<path class="ar" marker-end="url(#a)" d="M810 204H790"/>
+<path class="ar d" marker-end="url(#a)" d="M875 176V156"/>
+<path class="ar d" marker-end="url(#a)" d="M875 232V270"/>
+<path class="ar d" marker-end="url(#a)" d="M810 298H790"/>
+<path class="ar d" marker-end="url(#a)" d="M1025 156V204H940"/>
+<path class="ar d" marker-start="url(#a)" marker-end="url(#a)" d="M940 222H1000V383H940"/>
+<path class="ar d" marker-end="url(#a)" d="M790 318H800V383H810"/>
+<path class="ar" marker-end="url(#a)" d="M240 96V130M550 96V130"/>
+<g class="n"><rect x="485" y="40" width="130" height="56" rx="8"/><text x="550" y="64" text-anchor="middle">Fluent Bit / Vector</text><text x="550" y="80" text-anchor="middle" class="lbl">direct to stream</text></g>
+</svg>
+</div>
+<p>Orange = reporting and ingest, red = alerting, dashed grey = failure store. Dashed arrows are control and config links: the Admin UI queries Athena, writes rules to DynamoDB (which the Alert Lambda reads), and reads and redrives from the S3 failure store. Firehose also writes unprocessable records to the failure store's <code>errors/</code> prefix.</p>
+
+<h2>3. How it works</h2>
+<ol>
+<li><b>Ingest:</b> RDS exports audit logs to CloudWatch Logs. One subscription filter (empty pattern) forwards everything to a Kinesis stream. Splitting at the stream avoids the two-filters-per-log-group limit and lets each consumer fail and recover independently.</li>
+<li><b>Reporting:</b> Firehose buffers 60 s or 64 MB, calls a transform Lambda (JSON to CSV), gzips and writes partitioned files to S3 (<code>db=/dt=/hh=</code>). Delay of a minute or two is fine here.</li>
+<li><b>Querying:</b> a Glue Data Catalog table describes the S3 layout; Athena reads the gzip files directly. A scheduled job (EventBridge + Athena or Lambda) runs the monthly report queries and writes results to S3 or emails them.</li>
+<li><b>Alerting:</b> a Lambda reads the stream directly (no Firehose delay), applies exclusion rules and alert settings managed in the Admin UI, and sends only matching events to the SIEM or pager. S3 still holds everything, so excluded events are never lost, only not alerted.</li>
+</ol>
+<p><b>Need data faster than monthly?</b> Run Athena queries on demand or on a schedule. Security events already reach the SIEM in seconds, so no warehouse is needed for speed.</p>
+
+<h2>4. CSV contract</h2>
+<div class="scroll"><table>
+<tr><th>Column</th><th>Notes</th></tr>
+<tr><td>event_id</td><td>SHA-256 of log stream + CloudWatch event id (dedup key)</td></tr>
+<tr><td>event_time_utc, db_instance, db_user, client_host</td><td>Time from the audit record; instance from log group name</td></tr>
+<tr><td>connection_id, query_id, operation, db_name, object_name, return_code</td><td>Common fields across engines</td></tr>
+<tr><td>statement</td><td>Quoted, escaped, truncated to 8000 chars</td></tr>
+<tr><td>raw_json</td><td>Engine-specific extras kept as JSON, since each RDS engine formats audit logs differently</td></tr>
+<tr><td>log_group, log_stream, ingest_ts</td><td>Lineage for replay</td></tr>
+</table></div>
+
+<h2>5. Athena table</h2>
+<pre><code>CREATE EXTERNAL TABLE audit_events (
+  event_id string, event_time_utc string, db_instance string, db_user string,
+  client_host string, connection_id string, query_id string, operation string,
+  db_name string, object_name string, return_code int, statement string,
+  raw_json string, log_group string, log_stream string, ingest_ts string)
+PARTITIONED BY (db string, dt string)
+ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde'
+LOCATION 's3://&lt;bucket&gt;/audit/'
+TBLPROPERTIES ('projection.enabled'='true','projection.dt.type'='date',
+  'projection.dt.format'='yyyy-MM-dd','projection.dt.range'='2026-01-01,NOW',
+  'projection.db.type'='injected',
+  'storage.location.template'='s3://&lt;bucket&gt;/audit/db=${db}/dt=${dt}/');
+-- Monthly report; dedup duplicates at read time
+SELECT operation, db_user, count(*) FROM (
+  SELECT DISTINCT event_id, operation, db_user FROM audit_events
+  WHERE db='orders' AND dt BETWEEN '2026-12-01' AND '2026-12-31')
+GROUP BY 1,2;</code></pre>
+<p>Partition projection removes the need for a crawler. Later, compact to Parquet with a monthly Glue or Athena <code>CTAS</code> job for cheaper scans.</p>
+
+<h2>6. Alert rules and Lambda</h2>
+<pre><code>{ "alert_operations": ["DDL","DROP","ALTER","CREATE","INSERT","UPDATE","DELETE"],
+  "exclude_users": ["app_svc_orders","rdsadmin","monitoring"],
+  "exclude_databases": ["information_schema","mysql"],
+  "exclude_objects_regex": ["^tmp_","^batch_"] }</code></pre>
+<pre><code>def handler(event, ctx):
+    r, alerts = rules(), []          # rules(): config store value cached ~60 s
+    for rec in event["Records"]:
+        p = json.loads(gzip.decompress(base64.b64decode(rec["kinesis"]["data"])))
+        if p.get("messageType") != "DATA_MESSAGE": continue
+        for e in p["logEvents"]:
+            f = parse(e["message"])
+            if match(f, r): alerts.append({**f, "event_id": e["id"]})
+    if alerts: post_to_siem(alerts)  # raise on failure so the batch retries</code></pre>
+<ul>
+<li>Event source mapping: batch size 100, batch window 1 to 5 s, bisect on error, max 3 retries; after that the Lambda writes the full failed events and the error reason to the S3 failure store and returns success. A last-resort on-failure destination catches crashes (pointer only).</li>
+<li>Use <code>event_id</code> as the dedup key at the SIEM; delivery is at-least-once.</li>
+<li>If the rules fail to load, keep the last cached rules and alarm.</li>
+<li>With three or more stream consumers, use enhanced fan-out.</li>
+</ul>
+
+<h2>7. Resilience</h2>
+<div class="scroll"><table>
+<tr><th>Failure</th><th>Mitigation</th></tr>
+<tr><td>Firehose / CSV Lambda down</td><td>Stream keeps 7 days; Firehose resumes from checkpoint. Alarm on iterator age.</td></tr>
+<tr><td>Bad audit line</td><td>Transform returns ProcessingFailed; record lands in S3 <code>errors/</code> for reprocessing.</td></tr>
+<tr><td>Alert Lambda or SIEM down</td><td>Retries, then full failed events go to the S3 failure store; stream still holds data. Reporting path unaffected.</td></tr>
+<tr><td>Stream throttled</td><td>On-demand capacity mode or more shards.</td></tr>
+<tr><td>Duplicates</td><td>Dedup on <code>event_id</code> in queries and at the SIEM.</td></tr>
+<tr><td>Region / AZ failure</td><td>Services are multi-AZ; optional S3 cross-region replication.</td></tr>
+<tr><td>Tampering or deletion</td><td>S3 versioning, Object Lock, KMS, CloudTrail data events on the bucket.</td></tr>
+</table></div>
+
+<h2>8. Monitoring</h2>
+<ul>
+<li>Kinesis iterator age, Firehose data freshness, Lambda errors and throttles, failure store object count and oldest age (including <code>errors/</code>).</li>
+<li>Hourly reconciliation: compare event counts per log stream (Logs Insights) to S3 row counts.</li>
+<li>Heartbeat: a harmless DDL on a test schema every 15 minutes should trigger an alert and appear in S3.</li>
+</ul>
+
+<h2>9. Replay</h2>
+<ol>
+<li>Within 7 days: reset the Firehose or Lambda consumer position on the stream.</li>
+<li>Older: CloudWatch <code>CreateExportTask</code> to S3, then batch-run the same transform.</li>
+<li>Dedup on <code>event_id</code> makes reruns safe.</li>
+</ol>
+
+<h2>10. Security and trade-offs</h2>
+<ul>
+<li>Least privilege per hop; KMS on logs, stream and S3; mask sensitive literals in <code>statement</code> if needed; restrict Athena access with workgroups and Lake Formation.</li>
+<li><b>Cost:</b> stream shard hours and Lambda are the main fixed costs. Athena is pay per scan, so partitions and Parquet matter.</li>
+<li><b>Simpler alternative:</b> for a few rules without exclusions, use CloudWatch metric filters and alarms instead of the alert Lambda. Exclusions make Lambda the better choice here.</li>
+<li><b>Later option:</b> add Snowflake or Redshift if many users need fast interactive dashboards.</li>
+</ul>
+<h2>11. Databases on EC2 or on-prem (not RDS)</h2>
+<p><b>Decision (ADR-14, amends ADR-12):</b> three collector methods are supported: the CloudWatch agent (default and recommended, via a log group), and Fluent Bit or Vector (direct to the Kinesis stream). Direct sources use the common envelope below. Enable disk buffering on direct shippers, because they bypass the CloudWatch log group buffer.</p>
+<p>Only the first hop changes. RDS exports to CloudWatch Logs for you; elsewhere you ship the audit log yourself. From the Kinesis stream onward, both paths stay the same.</p>
+<div class="scroll"><table>
+<tr><th>Source</th><th>How logs reach AWS</th><th>Notes</th></tr>
+<tr><td>DB on EC2</td><td>CloudWatch agent tails the audit file and writes to a CloudWatch log group; the existing subscription filter takes over.</td><td>Instance role grants <code>logs:PutLogEvents</code>. Same envelope as RDS, so no Lambda changes beyond the parser.</td></tr>
+<tr><td>On-prem (option A)</td><td>Same CloudWatch agent on the server, over VPN, Direct Connect or HTTPS, using SSM hybrid activation or IAM Roles Anywhere for credentials.</td><td>Keeps one format and one pipeline. Pays CloudWatch ingestion cost.</td></tr>
+<tr><td>On-prem (option B)</td><td>Fluent Bit, Vector or Filebeat ships straight to Kinesis Data Streams, skipping CloudWatch.</td><td>Cheaper at high volume, but records are not in the CloudWatch envelope. Use a common envelope (see below).</td></tr>
+</table></div>
+<ul>
+<li><b>Common envelope:</b> have the shipper add <code>source</code> (rds, ec2, onprem), <code>host</code> and <code>engine</code> fields, and make both Lambdas detect the CloudWatch format versus the plain one. Then every source feeds the same stream.</li>
+<li><b>Agent resilience:</b> the agent tracks file offsets and buffers to local disk during network loss. Plan for log rotation, enough disk for the outage window, and an alarm when the agent stops sending.</li>
+<li><b>Gotchas:</b> sync clocks (NTP, record UTC), make sure auditing itself is enabled and cannot be disabled by the DBAs being audited, and write a parser per engine (pgaudit, MySQL or MariaDB audit plugin, Oracle, SQL Server).</li>
+<li><b>Tamper resistance:</b> on self-managed hosts, privileged users can edit local files. Ship logs off-host quickly and restrict who can stop the agent.</li>
+</ul>
+
+<h2>12. Reporting exclusions (separate from alert exclusions)</h2>
+<div class="scroll"><table>
+<tr><th></th><th>Alert exclusions</th><th>Reporting exclusions</th></tr>
+<tr><td>Purpose</td><td>Cut noise and SIEM cost</td><td>Keep reports relevant (for example, drop service-account reads from a SOX report)</td></tr>
+<tr><td>Applied where</td><td>Alert Lambda, in real time</td><td>Athena view, at query time</td></tr>
+<tr><td>Rules stored in</td><td>Config store (DynamoDB), managed by the Admin UI</td><td>Versioned JSON in Git or S3, with effective dates</td></tr>
+<tr><td>Effect on S3 data</td><td>None</td><td>None; the full trail stays untouched</td></tr>
+</table></div>
+<ul>
+<li><b>Never drop evidence at write time.</b> S3 holds every event. Reporting exclusions are a filter on top, so a rule can be corrected and past reports regenerated.</li>
+<li>Create <code>audit_events_reportable</code> as a view over <code>audit_events</code> that applies the current rule set. Auditors can still query the unfiltered table when needed.</li>
+<li>Each rule carries a reason, an approver and effective-from and effective-to dates, so a report can be reproduced as of any date.</li>
+<li>Every report records the rule-set version and the count of events excluded per rule, so auditors can see what was left out and why.</li>
+<li>If cost or privacy ever forces write-time separation, route excluded events to a separate cold prefix instead of dropping them.</li>
+</ul>
+
+<h2>13. Admin UI and API</h2>
+<ul>
+<li><b>Purpose:</b> one place to manage the platform: onboard sources (database, log group, agent status), edit alert and reporting exclusion rules, run and download reports, and view pipeline health.</li>
+<li><b>Shape:</b> one full-stack container on ECS Fargate behind an ALB, signing users in through Cognito (SAML/OIDC federation). Config lives in DynamoDB (sources, rule drafts, approvals) and versioned files in S3. Approved alert rules and alert destinations are saved to the config store that the alert Lambda reads (cached about 60 s); approved reporting rules update the Athena view and the rule-set version.</li>
+<li><b>Separation of duties:</b> the author of a rule cannot approve it. Roles: viewer, rule author, approver, admin.</li>
+<li><b>Admin actions are audit evidence too:</b> every change is recorded in an append-only log (DynamoDB stream to S3 with Object Lock) plus CloudTrail, so auditors can see who changed which exclusion and when.</li>
+<li><b>Report service is part of the Admin API:</b> it runs queries, manages schedules, sends email links and writes finished reports to the S3 reports bucket. It is not a separate component.</li>
+<li><b>Failed-record handling in the UI:</b> a Failures page reads one S3 failure store (alert failures and the Firehose <code>errors/</code> prefix), with count, oldest age, error reason and source. Operators can inspect a failure, <b>redrive</b> it (re-run the alert batch, or reprocess the S3 error object) or <b>discard</b> it with a recorded reason. Discard is limited to approver or admin roles, and every action is logged. An alarm fires when the oldest failure is older than a set threshold.</li>
+<li><b>Health view:</b> per-source last event time, agent heartbeat, stream iterator age, failure store backlog, error counts.</li>
+<li><b>Self-deployable:</b> the whole stack ships as one IaC template (CloudFormation or CDK) into the customer's account. The UI reads only that account's data.</li>
+</ul>
+
+<h2>14. Reports: query, schedule, deliver</h2>
+<ul>
+<li><b>All in the Admin UI.</b> Users pick a report template or build a query, set parameters (databases, date range, users) and run it now or on a schedule. There is no separate tool.</li>
+<li><b>Execution:</b> the API runs Athena in a dedicated, read-only workgroup with a scan limit and timeout, against <code>audit_events_reportable</code> (or the full table for approved roles). Templates are parameterized; free-form SQL is limited to an elevated role.</li>
+<li><b>Scheduling:</b> the UI creates EventBridge Scheduler entries that trigger the report service. Schedules and recipients are managed in the UI and stored in DynamoDB.</li>
+<li><b>Delivery by email link:</b> SES sends a message containing only a link, never the data. The link opens the UI (SSO required), which then issues a short-lived pre-signed URL. An unauthenticated or forwarded link gives nothing.</li>
+<li><b>Consume in the UI:</b> view results as a paged table, filter and sort, and download as CSV, Parquet or PDF. Large results are streamed from the S3 reports bucket (KMS-encrypted, lifecycle-managed, Object Lock for SOX reports).</li>
+<li><b>Each run is evidence:</b> store the query, parameters, requester, run time, reporting rule-set version, excluded-event counts per rule, row count and a SHA-256 checksum of the output.</li>
+<li><b>Long-term retention:</b> finished reports are stored in the S3 reports bucket in two classes. <i>Evidence reports</i> (scheduled and SOX reports) get Object Lock in compliance mode and a retention period set by policy. <i>Ad-hoc results</i> expire by lifecycle rule after a short period. The class is chosen in the UI when a report or schedule is created.</li>
+<li><b>Access control:</b> roles and per-database scoping decide who sees which data; every view and download is logged.</li>
+</ul>
+
+<h2>15. Hosting the Admin UI and config store</h2>
+<div class="scroll"><table>
+<tr><th>Part</th><th>Recommended</th><th>Notes</th></tr>
+<tr><td>Admin app (UI + API)</td><td>One full-stack container on ECS Fargate behind an Application Load Balancer, with AWS WAF and an ACM certificate</td><td>Handles server-side rendering, long downloads and background report jobs. At least 2 tasks across AZs, with autoscaling. Use an internal ALB for private-only access over VPN or Direct Connect, or a public ALB with WAF IP rules.</td></tr>
+<tr><td>Sign-in</td><td>Cognito user pool federated to the customer's IdP (SAML or OIDC), or IAM Identity Center</td><td>MFA from the IdP; role claims map to viewer, author, approver, admin. The ALB can authenticate users against Cognito before traffic reaches the app.</td></tr>
+<tr><td>Heavy jobs</td><td>Separate Fargate tasks started by the app (or Step Functions)</td><td>Large PDFs and exports run outside the web tasks so they never slow the UI.</td></tr>
+<tr><td>Config store</td><td>DynamoDB, on-demand, KMS customer key, point-in-time recovery, deletion protection</td><td>Rules are versioned items (id + version). Conditional writes enforce approvals without races.</td></tr>
+<tr><td>Admin history</td><td>DynamoDB Streams to S3 with Object Lock</td><td>Append-only record of who changed what.</td></tr>
+<tr><td>Deployment</td><td>One CDK or CloudFormation stack per customer account</td><td>Data plane (pipeline) and control plane (UI, API, config) as separate stacks so each upgrades independently.</td></tr>
+</table></div>
+<ul>
+<li><b>Why DynamoDB:</b> serverless, fast reads for the alert Lambda's cache refresh, no database to patch or audit. A relational store (Aurora or RDS Postgres) is only worth it if you need complex queries over config, and it adds a database that itself needs auditing.</li>
+<li><b>Resilience:</b> all of these services are multi-AZ by default; add AWS Backup for the config store. The alert path keeps working from its cached rules even if the UI or API is down.</li>
+<li><b>Security:</b> the UI never touches data directly; only the API does, with least-privilege roles, and Athena access is limited to the reporting workgroup.</li>
+</ul>
+
+<div class="scroll"><table>
+<tr><th>Hosting option considered</th><th>Fit</th><th>Verdict</th></tr>
+<tr><td>EC2</td><td>Full control, but you patch, scale and build high availability yourself</td><td>Avoid: highest operations burden, weakest fit for self-deployment</td></tr>
+<tr><td>Amplify Hosting</td><td>Easiest for Next.js-style apps, with managed server rendering and CI/CD</td><td>Quick start, but mainly public-facing with limited private-network options and tied to supported frameworks</td></tr>
+<tr><td>ECS Fargate + ALB</td><td>Any framework, long requests, background jobs, private or public, same container image in every customer account</td><td><b>Recommended</b></td></tr>
+<tr><td>S3 + CloudFront SPA + Lambda API</td><td>Cheapest, near-zero idle cost</td><td>Works, but sessions, large downloads and long jobs each need extra pieces</td></tr>
+</table></div>
+
+<h2>16. Architecture decision record</h2>
+<div class="scroll"><table>
+<tr><th>ID</th><th>Decision</th><th>Why</th><th>Trade-off</th></tr>
+<tr><td>ADR-1</td><td>Drop Snowflake; use S3 + Glue + Athena for reporting.</td><td>Reports are monthly, and nobody needs quick consumption. Pay per query, no load step.</td><td>Slower, scan-priced queries. A warehouse can be added later if interactive demand appears.</td></tr>
+<tr><td>ADR-2</td><td>Keep a Kinesis stream and split to two consumers there.</td><td>Replay buffer (7 days), independent failure of each path, avoids the two-subscription-filter limit.</td><td>Extra service and shard cost.</td></tr>
+<tr><td>ADR-3</td><td>Use Firehose for the reporting path only.</td><td>Ready-made batching, gzip, date paths, retries and errors folder. Delay is fine for reports.</td><td>60 s or more buffering, so never used for alerting.</td></tr>
+<tr><td>ADR-4</td><td>Alerting via Lambda reading the stream directly, with rules in SSM Parameter Store.</td><td>Exclusions are mandatory; seconds of latency; rules change without redeploy.</td><td>Code to own, test and monitor. Metric filters remain a fallback for simple rules.</td></tr>
+<tr><td>ADR-5</td><td>S3 keeps the full audit trail; the SIEM receives only filtered matches.</td><td>Avoids SIEM cost and noise; full history stays queryable in Athena.</td><td>Alerts depend on rule correctness; excluded events never alert.</td></tr>
+<tr><td>ADR-6</td><td>Keep a <code>raw_json</code> column beside common typed columns.</td><td>Each DB engine formats audit logs differently; typed columns keep queries fast.</td><td>Engine-specific fields need JSON functions in Athena.</td></tr>
+<tr><td>ADR-7</td><td>Faster access to data = scheduled or on-demand Athena queries.</td><td>Security events already reach the SIEM or pager in seconds.</td><td>Not suitable for many concurrent dashboard users.</td></tr>
+<tr><td>ADR-8</td><td>Non-RDS sources use the CloudWatch agent or a shipper with a common envelope into the same stream.</td><td>One pipeline for RDS, EC2 and on-prem.</td><td>Per-engine parsers and agent management on self-managed hosts.</td></tr>
+<tr><td>ADR-9</td><td>Support three source shippers: CloudWatch agent (into a log group), Fluent Bit and Vector (straight into the Kinesis stream).</td><td>Covers EC2 and on-prem databases with the same downstream pipeline.</td><td>Agents to deploy and monitor; direct-to-stream sources need the common envelope.</td></tr>
+<tr><td>ADR-10</td><td>Product direction: self-deployable, cloud-native, deployed into the customer's own account. Productization is deferred.</td><td>Trust is fragile for SOX evidence; customer-owned data avoids holding their evidence and reduces our liability.</td><td>Per-customer deployments need upgrade tooling and support.</td></tr>
+<tr><td>ADR-11</td><td>Reporting exclusions are separate from alert exclusions and applied at query time through a view, with versioned, dated rules.</td><td>Evidence is never dropped; reports are reproducible and explainable to auditors.</td><td>Queries scan excluded rows too; rule-set versioning must be maintained.</td></tr>
+<tr><td>ADR-12</td><td>Standardize on the CloudWatch agent for non-RDS sources. All sources enter via CloudWatch Logs and one subscription filter. Supersedes the Fluent Bit and Vector option of ADR-9.</td><td>One format, one envelope, one pipeline, one agent to support. RDS already uses the same path.</td><td>CloudWatch ingestion cost; the agent can only send to CloudWatch Logs, not directly to Kinesis.</td></tr>
+<tr><td>ADR-13</td><td>Add an Admin UI and API for sources, alert and reporting rules, reports and health, with SSO, approvals and an audit trail.</td><td>Operators manage rules without code; rule changes are controlled and become audit evidence.</td><td>An extra application to build, secure and keep SOC-ready.</td></tr>
+<tr><td>ADR-14</td><td>Keep all three collectors: CloudWatch agent (default), Fluent Bit and Vector (direct to stream). Amends ADR-12.</td><td>Flexibility for environments where CloudWatch cost or the agent is a poor fit, without changing downstream.</td><td>Common envelope and two Lambda input formats to maintain; disk buffering must be configured on direct shippers.</td></tr>
+<tr><td>ADR-15</td><td>Querying, scheduling and viewing reports happen only in the Admin UI. Email carries a login-gated link, not data. Each run records its evidence metadata.</td><td>One controlled interface; sensitive evidence never leaves in email; reports are reproducible and checksummed.</td><td>The UI and API must handle large results and query guardrails.</td></tr>
+<tr><td>ADR-16</td><td>Reports are stored in an S3 reports bucket with two retention classes: evidence reports (Object Lock, long retention) and ad-hoc results (short expiry).</td><td>SOX reports need tamper-proof long-term retention; ad-hoc output should not pile up.</td><td>Retention periods must be set by policy; locked reports cannot be deleted early.</td></tr>
+<tr><td>ADR-17</td><td>Remove SSM Parameter Store. The Admin UI is the single control plane for alert rules, alert destinations, reporting rules and schedules, stored in a config store the alert Lambda reads directly. Supersedes the SSM part of ADR-4.</td><td>One place to manage and audit changes; fewer moving parts; connectivity matches the diagram.</td><td>The Admin UI is now on the path for rule changes; the Lambda keeps its last cached rules if the store is unreachable.</td></tr>
+<tr><td>ADR-18</td><td>The report service is part of the Admin UI and API, not a separate component.</td><td>Simpler architecture; one place for access control and audit.</td><td>The API takes on query, scheduling and email duties; heavy jobs need Step Functions or Fargate.</td></tr>
+<tr><td>ADR-19</td><td>Host the UI as a static SPA on S3 + CloudFront with WAF and SSO via Cognito; API on API Gateway + Lambda; config store on DynamoDB; deploy as one IaC stack per customer account.</td><td>Serverless, low operations, multi-AZ by default, fits self-deployment.</td><td>Lambda time limits for heavy jobs; DynamoDB suits key lookups better than ad-hoc config queries.</td></tr>
+<tr><td>ADR-20</td><td>Keep the alert consumer as a separate Lambda, built and deployed in the same repo and IaC stack as the Admin app. Alert rules are authored, approved and enforced through the Admin UI; the Lambda only applies what the UI has approved. No shared rules library.</td><td>Alerting stays available when the UI or API is down or being deployed; smaller attack surface; managed checkpointing, retries and DLQ.</td><td>Two deployables to operate; rule changes reach the Lambda through the config store cache (about 60 s).</td></tr>
+<tr><td>ADR-21</td><td>Failed records are consumable in the Admin UI: the alert DLQ and the Firehose errors prefix are listed, inspected, redriven or discarded (with reason, role-restricted, logged).</td><td>Operators resolve failures without AWS console access; nothing is silently lost; actions are auditable.</td><td>A Lambda DLQ message holds a pointer (stream, shard, sequence range), not the events, so the UI must fetch the records from the stream before its 7-day retention ends. The age alarm covers this.</td></tr>
+<tr><td>ADR-22</td><td>Replace the SQS DLQ with an S3 failure store. The alert Lambda writes full failed events plus the error reason to S3; Firehose <code>errors/</code> lives in the same store. The Admin UI lists, inspects, redrives and discards from it. Supersedes the DLQ part of ADR-21.</td><td>The full events are kept, so nothing expires after 7 days; one place for all failures; supports Object Lock and Athena queries; no queue to run.</td><td>The Lambda must handle S3 write failures (raise so the batch retries). A crash before the write falls back to a pointer-only record, which depends on the stream's 7-day retention.</td></tr>
+<tr><td>ADR-23</td><td>Host the Admin app as one full-stack container on ECS Fargate behind an ALB with WAF and Cognito authentication. The diagram splits it into Admin UI + API, Cognito, DynamoDB and the S3 failure store. Supersedes the static SPA and API Gateway hosting in ADR-19.</td><td>A static SPA is awkward for a full-stack app with sessions, long downloads and report jobs. Fargate gives one deployable, runs private or public, and needs no server patching.</td><td>Always-on baseline cost (at least 2 tasks) and container image patching. Amplify is faster to start but has less network control.</td></tr>
+</table></div>
+<p><b>Open questions:</b> which RDS engines and non-RDS sources are in scope; retention period per compliance needs (the audit data is SOX evidence); which SIEM or pager is the target; whether native auditing is acceptable or must be scoped or replaced (Database Activity Streams, proxy) because of performance impact; whether the data stays in our own account or must be hosted per customer, and the SOC 1 or SOC 2 implications.</p>
+</main>
+</body>
+</html>

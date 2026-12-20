@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Database Audit Logs: Reporting and Alerting Design (v2 — DAS + Parquet)</title>
+<meta name="claude:search" content="Enterprise AWS Database Activity Monitoring (DAM) architecture v2: hybrid ingest via DAS, Fluent Bit/Vector, and CloudWatch Logs fallback; shared Collector Lambda with KMS DEK caching, canonical normalization, and inline stateless alerting; Firehose Direct PUT to raw Apache Parquet in S3 with Glue and Athena; complete cost math, guardrails, and ADR-1 through ADR-33.">
+<style>
+:root{
+  --bg:#fafaf8;--fg:#1f2328;--mut:#5d6570;--card:#fff;--bd:#dcdad3;
+  --aws:#c76a00;--al:#b3261e;--code:#f1f0ec;--pill-bg:#f0eee8;
+  --ok:#1a7f37;--ok-bg:#dafbe1;--ok-bd:#aceebb;
+  --am:#9a6700;--am-bg:#fff8c5;--am-bd:#fae17d;
+  --sp:#57606a;--sp-bg:#eaeef2;--sp-bd:#d0d7de;
+  box-sizing:border-box;
+  padding-top:env(safe-area-inset-top,0px);
+  padding-bottom:env(safe-area-inset-bottom,0px)
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#15171a;--fg:#e8e6e1;--mut:#9aa0a8;--card:#1e2125;--bd:#33373d;
+    --aws:#ffa94d;--al:#ff8a80;--code:#25282d;--pill-bg:#24282e;
+    --ok:#3fb950;--ok-bg:#12261e;--ok-bd:#238636;
+    --am:#d29922;--am-bg:#2a210f;--am-bd:#9e6a03;
+    --sp:#8b949e;--sp-bg:#21262d;--sp-bd:#30363d
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#15171a;--fg:#e8e6e1;--mut:#9aa0a8;--card:#1e2125;--bd:#33373d;
+  --aws:#ffa94d;--al:#ff8a80;--code:#25282d;--pill-bg:#24282e;
+  --ok:#3fb950;--ok-bg:#12261e;--ok-bd:#238636;
+  --am:#d29922;--am-bg:#2a210f;--am-bd:#9e6a03;
+  --sp:#8b949e;--sp-bg:#21262d;--sp-bd:#30363d
+}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:980px;margin:0 auto;padding:24px 18px 68px}
+header{margin-bottom:1.5em}
+h1{font-size:1.85rem;line-height:1.25;margin:.15em 0 .25em}
+h2{font-size:1.25rem;margin:2.1em 0 .55em;border-bottom:1px solid var(--bd);padding-bottom:.3em}
+h3{font-size:1.03rem;margin:1.3em 0 .4em;color:var(--fg)}
+.lead{color:var(--mut);margin:.2em 0 .9em;font-size:1.02rem}
+.meta-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 0 6px}
+.pills{display:flex;flex-wrap:wrap;gap:6px}
+.pill{font-size:.78rem;padding:3px 10px;border-radius:999px;background:var(--pill-bg);border:1px solid var(--bd);color:var(--mut);font-weight:500}
+.pill b{color:var(--fg);font-weight:600}
+.theme-btn{background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:999px;padding:5px 12px;font:500 .8rem -apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.theme-btn:hover{border-color:var(--aws)}
+.scroll{overflow-x:auto;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:8px;margin:.7em 0}
+table{border-collapse:collapse;width:100%;min-width:640px;font-size:.9rem}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--bd);vertical-align:top}
+th{color:var(--mut);font-weight:600}
+tr:last-child td{border-bottom:none}
+pre{background:var(--code);border:1px solid var(--bd);border-radius:8px;padding:12px;overflow-x:auto;font-size:.82rem;line-height:1.5;margin:.7em 0}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.88em}
+.callout{background:var(--card);border:1px solid var(--bd);border-left:4px solid var(--aws);border-radius:8px;padding:12px 14px;margin:1em 0;font-size:.93rem}
+.callout.warn{border-left-color:var(--al)}
+svg text{fill:var(--fg);font:12px -apple-system,"Segoe UI",sans-serif}
+.n rect{fill:var(--card);stroke:var(--aws);stroke-width:1.5}
+.n.a rect{stroke:var(--al);stroke-width:1.5}
+.n.f rect{stroke:var(--mut);stroke-dasharray:4 3;stroke-width:1.5}
+.n.o rect{stroke:var(--mut);stroke-dasharray:5 3;stroke-width:1.3;fill:var(--card)}
+.ar{stroke:var(--mut);stroke-width:1.5;fill:none}
+.ar.d{stroke-dasharray:4 3}
+.ar.red{stroke:var(--al);stroke-width:1.6}
+.lbl{fill:var(--mut)!important;font-size:10.5px!important}
+.hdr-lbl{fill:var(--mut)!important;font-size:11px!important;font-weight:600}
+.filters{display:flex;flex-wrap:wrap;gap:6px;margin:.6em 0 .8em}
+.chip{background:var(--card);color:var(--mut);border:1px solid var(--bd);border-radius:999px;padding:4px 12px;font:500 .8rem -apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointer}
+.chip:hover{color:var(--fg);border-color:var(--aws)}
+.chip.active{background:var(--aws);border-color:var(--aws);color:#fff}
+.badge{display:inline-block;font-size:.73rem;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid transparent;white-space:nowrap}
+.b-accepted{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-bd)}
+.b-amended{color:var(--am);background:var(--am-bg);border-color:var(--am-bd)}
+.b-superseded{color:var(--sp);background:var(--sp-bg);border-color:var(--sp-bd)}
+.hidden-row{display:none}
+.small-note{font-size:.86rem;color:var(--mut)}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Database Audit Logs: Reporting and Alerting</h1>
+  <p class="lead">Hybrid ingest (DAS + Fluent Bit/Vector + CloudWatch fallback), single canonical schema, raw Apache Parquet in S3, and inline stateless alerting—built to bypass CloudWatch costs and Firehose/KMS traps.</p>
+  <div class="meta-bar">
+    <div class="pills">
+      <span class="pill">Architecture <b>v2</b></span>
+      <span class="pill">Raw Storage: <b>Apache Parquet</b></span>
+      <span class="pill">Alerting: <b>Stateless inline</b></span>
+      <span class="pill">Updated: <b>Dec 2026</b></span>
+    </div>
+    <button type="button" class="theme-btn" id="themeToggle" aria-label="Toggle color theme">Theme: Auto</button>
+  </div>
+</header>
+
+<h2>1. Goals</h2>
+<ul>
+  <li><b>Complete, tamper-resistant, replayable raw audit trail</b> stored directly as <b>Apache Parquet</b> in S3 (columnar, splittable, Snappy/ZSTD compressed, with <code>raw_json</code> preserving engine-specific extras losslessly).</li>
+  <li><b>Near-real-time stateless alerting (seconds)</b> directly from the Collector Lambda, applying approved exclusion rules so the SIEM or pager receives only actionable matches.</li>
+  <li><b>Monthly and ad-hoc reporting</b> via Athena over Parquet with partition projection (no warehouse load step; Snowflake, Redshift, or Iceberg remain optional later).</li>
+  <li><b>Enterprise cost and throughput scaling:</b> avoid CloudWatch Logs (~$0.50/GB standard ingest) on high-volume DBs and EC2/on-prem while guarding against Firehose 5 KB billing rounding, KMS per-event calls, 1-to-1 Firehose sprawl, and Collector self-logging.</li>
+</ul>
+
+<h2>2. Architecture Diagram</h2>
+<div class="scroll">
+<svg viewBox="0 0 1190 490" width="1190" style="min-width:1090px;display:block" role="img" aria-label="Architecture diagram v2 — DAS + Parquet">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--mut)"/></marker>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--al)"/></marker>
+  </defs>
+
+  <!-- Section headers -->
+  <text x="16" y="20" class="hdr-lbl">1. Hybrid Ingest (3 paths)</text>
+  <text x="530" y="20" class="hdr-lbl">2. Optional Bus</text>
+  <text x="690" y="20" class="hdr-lbl">3. Reporting Path (raw Parquet, no transform Lambda)</text>
+  <text x="690" y="268" class="hdr-lbl">4. Alert Path (seconds, stateless)</text>
+  <text x="1008" y="20" class="hdr-lbl">5. Control Plane</text>
+
+  <!-- Path 1: EC2 / On-Prem -->
+  <g class="n">
+    <rect x="16" y="42" width="146" height="58" rx="8"/>
+    <text x="89" y="67" text-anchor="middle">EC2 / On-Prem DBs</text>
+    <text x="89" y="83" text-anchor="middle" class="lbl">audit files / syslog</text>
+  </g>
+  <g class="n">
+    <rect x="184" y="42" width="154" height="58" rx="8"/>
+    <text x="261" y="65" text-anchor="middle">Fluent Bit / Vector</text>
+    <text x="261" y="80" text-anchor="middle" class="lbl">disk buf, micro-batch</text>
+    <text x="261" y="92" text-anchor="middle" class="lbl">canonical JSON, salt/UUID</text>
+  </g>
+  <path class="ar" marker-end="url(#ar)" d="M162 71H184"/>
+  <!-- Straight to Firehose Direct PUT -->
+  <path class="ar" marker-end="url(#ar)" d="M338 71H690"/>
+  <!-- Optional branch down to Optional Central Kinesis -->
+  <path class="ar d" marker-end="url(#ar)" d="M338 88H588V122"/>
+
+  <!-- Path 2: High-vol AWS DBs (DAS) -->
+  <g class="n">
+    <rect x="16" y="160" width="146" height="60" rx="8"/>
+    <text x="89" y="185" text-anchor="middle">RDS (Ora/SQL) &amp; Aurora</text>
+    <text x="89" y="202" text-anchor="middle" class="lbl">DAS enabled (busy/SOX)</text>
+  </g>
+  <g class="n">
+    <rect x="184" y="160" width="154" height="60" rx="8"/>
+    <text x="261" y="185" text-anchor="middle">Per-DB DAS Streams</text>
+    <text x="261" y="202" text-anchor="middle" class="lbl">aws-rds-das-*, CMK, 24h+</text>
+  </g>
+  <g class="n">
+    <rect x="364" y="160" width="148" height="68" rx="8"/>
+    <text x="438" y="183" text-anchor="middle">Collector Lambda</text>
+    <text x="438" y="198" text-anchor="middle" class="lbl">by Region / tier; decrypt</text>
+    <text x="438" y="211" text-anchor="middle" class="lbl">DEK cache + normalize</text>
+    <text x="438" y="223" text-anchor="middle" class="lbl">+ inline stateless alerts</text>
+  </g>
+  <path class="ar" marker-end="url(#ar)" d="M162 190H184"/>
+  <path class="ar" marker-end="url(#ar)" d="M338 190H364"/>
+
+  <!-- Path 3: Quiet / Non-DAS RDS fallback -->
+  <g class="n">
+    <rect x="16" y="290" width="146" height="58" rx="8"/>
+    <text x="89" y="315" text-anchor="middle">Quiet / Non-DAS RDS</text>
+    <text x="89" y="331" text-anchor="middle" class="lbl">PG/MySQL/Maria/Db2, &lt;80 GB</text>
+  </g>
+  <g class="n">
+    <rect x="184" y="290" width="154" height="58" rx="8"/>
+    <text x="261" y="315" text-anchor="middle">CloudWatch Logs</text>
+    <text x="261" y="331" text-anchor="middle" class="lbl">retention 30d+ (fallback)</text>
+  </g>
+  <g class="n">
+    <rect x="364" y="290" width="148" height="58" rx="8"/>
+    <text x="438" y="315" text-anchor="middle">Subscription Filter</text>
+    <text x="438" y="331" text-anchor="middle" class="lbl">empty pattern (all)</text>
+  </g>
+  <path class="ar" marker-end="url(#ar)" d="M162 319H184"/>
+  <path class="ar" marker-end="url(#ar)" d="M338 319H364"/>
+  <path class="ar" marker-end="url(#ar)" d="M438 290V228"/>
+
+  <!-- Optional Central Kinesis Stream -->
+  <g class="n o">
+    <rect x="528" y="122" width="136" height="68" rx="8"/>
+    <text x="596" y="144" text-anchor="middle">Central Kinesis</text>
+    <text x="596" y="159" text-anchor="middle" class="lbl">Optional: 2+ consumers</text>
+    <text x="596" y="172" text-anchor="middle" class="lbl">or multi-day replay</text>
+    <text x="596" y="184" text-anchor="middle" class="lbl">wide salt/UUID + EFO</text>
+  </g>
+  <!-- Optional arrows through Central Kinesis -->
+  <path class="ar d" marker-end="url(#ar)" d="M512 174H528"/>
+  <path class="ar d" marker-end="url(#ar)" d="M664 148H676V84H690"/>
+
+  <!-- Reporting Path (top right) -->
+  <g class="n">
+    <rect x="690" y="42" width="142" height="66" rx="8"/>
+    <text x="761" y="65" text-anchor="middle">Firehose (Direct PUT)</text>
+    <text x="761" y="80" text-anchor="middle" class="lbl">inline jq dyn. part.</text>
+    <text x="761" y="93" text-anchor="middle" class="lbl">native JSON→Parquet</text>
+    <text x="761" y="104" text-anchor="middle" class="lbl">NO transform Lambda</text>
+  </g>
+  <g class="n">
+    <rect x="850" y="42" width="136" height="66" rx="8"/>
+    <text x="918" y="66" text-anchor="middle">S3 Data Lake</text>
+    <text x="918" y="82" text-anchor="middle" class="lbl">raw Parquet</text>
+    <text x="918" y="95" text-anchor="middle" class="lbl">Snappy/ZSTD, Object Lock</text>
+  </g>
+  <g class="n">
+    <rect x="850" y="138" width="136" height="58" rx="8"/>
+    <text x="918" y="163" text-anchor="middle">Glue + Athena</text>
+    <text x="918" y="179" text-anchor="middle" class="lbl">1 schema + raw_json</text>
+    <text x="918" y="191" text-anchor="middle" class="lbl">partition projection</text>
+  </g>
+  <!-- Collector Lambda -> Firehose (packed >=100 KB concat JSON) -->
+  <path class="ar" marker-end="url(#ar)" d="M474 160V108H672V78H690"/>
+  <text x="580" y="103" text-anchor="middle" class="lbl">packed ≥100 KB JSON</text>
+  <path class="ar" marker-end="url(#ar)" d="M832 75H850"/>
+  <path class="ar" marker-end="url(#ar)" d="M918 108V138"/>
+
+  <!-- Alert Path (bottom right) -->
+  <g class="n a">
+    <rect x="690" y="286" width="142" height="60" rx="8"/>
+    <text x="761" y="311" text-anchor="middle">SIEM / Pager</text>
+    <text x="761" y="328" text-anchor="middle" class="lbl">matches only, dedup ID</text>
+  </g>
+  <g class="n">
+    <rect x="850" y="286" width="136" height="60" rx="8"/>
+    <text x="918" y="311" text-anchor="middle">DynamoDB</text>
+    <text x="918" y="328" text-anchor="middle" class="lbl">config, rules, history</text>
+  </g>
+  <g class="n f">
+    <rect x="690" y="390" width="296" height="58" rx="8"/>
+    <text x="838" y="414" text-anchor="middle">S3 Failure Store</text>
+    <text x="838" y="431" text-anchor="middle" class="lbl">errors/ + failed events (with reason)</text>
+  </g>
+
+  <!-- Collector Lambda -> SIEM (red arrow) -->
+  <path class="ar red" marker-end="url(#arr)" d="M486 228V316H690"/>
+  <text x="595" y="309" text-anchor="middle" class="lbl" style="fill:var(--al)!important">inline matches (seconds)</text>
+
+  <!-- DynamoDB -> Collector Lambda (dashed, 60 s cache) -->
+  <path class="ar d" marker-end="url(#ar)" d="M918 346V366H460V228"/>
+  <text x="688" y="360" text-anchor="middle" class="lbl">rules cache (~60 s)</text>
+
+  <!-- Collector Lambda -> S3 Failure Store (dashed) -->
+  <path class="ar d" marker-end="url(#ar)" d="M438 228V419H690"/>
+  <text x="564" y="412" text-anchor="middle" class="lbl">poison pills / failed batches</text>
+
+  <!-- Firehose -> S3 Failure Store (dedicated corridor x=841 between SIEM/Pager and DynamoDB) -->
+  <path class="ar d" marker-end="url(#ar)" d="M826 108H841V390"/>
+  <text x="846" y="246" text-anchor="start" class="lbl">errors/</text>
+
+  <!-- Control Plane (far right) -->
+  <g class="n">
+    <rect x="1008" y="42" width="136" height="58" rx="8"/>
+    <text x="1076" y="67" text-anchor="middle">Cognito</text>
+    <text x="1076" y="83" text-anchor="middle" class="lbl">SSO, roles, MFA</text>
+  </g>
+  <g class="n">
+    <rect x="1008" y="138" width="136" height="62" rx="8"/>
+    <text x="1076" y="164" text-anchor="middle">Admin UI + API</text>
+    <text x="1076" y="180" text-anchor="middle" class="lbl">Fargate + ALB + WAF</text>
+  </g>
+  <g class="n">
+    <rect x="1008" y="286" width="136" height="60" rx="8"/>
+    <text x="1076" y="311" text-anchor="middle">S3 Reports</text>
+    <text x="1076" y="328" text-anchor="middle" class="lbl">Object Lock, retention</text>
+  </g>
+
+  <!-- Control Plane links -->
+  <!-- Cognito -> Admin UI + API -->
+  <path class="ar d" marker-end="url(#ar)" d="M1076 100V138"/>
+  <!-- Admin UI + API -> Glue + Athena -->
+  <path class="ar d" marker-end="url(#ar)" d="M1008 169H986"/>
+  <!-- Admin UI + API -> S3 Reports (ONLY connection for S3 Reports) -->
+  <path class="ar" marker-end="url(#ar)" d="M1076 200V286"/>
+  <!-- Admin UI + API -> DynamoDB -->
+  <path class="ar d" marker-end="url(#ar)" d="M1008 188H996V316H986"/>
+  <!-- Admin UI + API <-> S3 Failure Store (outer right corridor x=1162, clear of S3 Reports) -->
+  <path class="ar d" marker-start="url(#ar)" marker-end="url(#ar)" d="M1144 169H1162V419H986"/>
+</svg>
+</div>
+<p class="small-note"><b>Legend:</b> Solid orange boxes = ingest, reporting, and control plane; red box/line = real-time stateless alerting; dashed grey = failure store and optional/control links. <b><code>S3 Reports</code></b> is completely separate from <b><code>S3 Failure Store</code></b> and connects <i>only</i> to <code>Admin UI + API</code> (for writing/reading evidence and ad-hoc reports). <b><code>S3 Failure Store</code></b> connects only to <code>Collector Lambda</code> (failed decryption, parsing, or alert delivery with error reason), <code>Firehose</code> (<code>ErrorOutputPrefix</code> / <code>errors/</code> for processing or Parquet format-conversion failures—written under Firehose's S3 destination prefix in production and surfaced alongside failed events in the UI), and bidirectionally to <code>Admin UI + API</code> (to list, inspect, redrive, and record approved discards). The <b>Central Kinesis Stream</b> is <b>optional by default</b> and omitted for standard S3 archiving + stateless alerting so you don't pay for Kinesis twice.</p>
+<tr>
+  <td><b>1. High-volume / compliance AWS DBs</b><br><span class="small-note">RDS Oracle, RDS SQL Server, Aurora MySQL/PostgreSQL</span></td>
+  <td><b>DAS</b> → per-DB Kinesis stream (<code>aws-rds-das-*</code>, KMS CMK encrypted, 24h default retention) → <b>Shared Collector Lambda</b> (grouped by Region/tier).</td>
+  <td>Break-even vs $0.50/GB CloudWatch: <b>~22 GB/mo</b> (Provisioned 1 shard, 24h), <b>~50 GB/mo</b> (Provisioned 7d), <b>~76 GB/mo</b> (On-Demand 24h).<br><b>RDS Oracle Unified Auditing caveats:</b> starting DAS clears existing audit data; AWS creates <code>RDS_DAS_PROTECTION_POLICY</code>; Oracle Multitenant and Read Replicas are unsupported; T2/T3 micro/small instances excluded; synchronous mode exists only on Aurora PostgreSQL.</td>
+</tr>
+<tr>
+  <td><b>2. EC2 / on-prem DBs</b><br><span class="small-note">Self-managed engines</span></td>
+  <td><b>Fluent Bit or Vector</b> with local disk buffering, dual-trigger micro-batching (250–500 KB compressed <i>or</i> 250 ms–1 s max wait), canonical JSON at the edge → <b>Firehose Direct PUT</b> (or optional Central Kinesis with wide salt <code>&lt;db&gt;#&lt;0..255&gt;</code> / UUID).</td>
+  <td>Bypasses CloudWatch Logs completely. Disk buffering protects against network loss; monitor agent heartbeats. (CloudWatch agent remains available as a secondary fallback for very quiet hosts.)</td>
+</tr>
+<tr>
+  <td><b>3. Quiet or unsupported standard RDS</b><br><span class="small-note">&lt;~25–80 GB/mo, or RDS PG/MySQL/MariaDB/Db2</span></td>
+  <td><b>CloudWatch Logs</b> (30d+ retention) → empty-pattern <b>Subscription Filter</b> → <b>Collector Lambda</b> (dual-envelope detection).</td>
+  <td>Avoids fixed per-DB Kinesis shard fees on low-volume DBs and covers engines where AWS does not offer DAS.</td>
+</tr>
+</table>
+</div>
+
+<h3>Six steps inside the Collector Lambda</h3>
+<ol>
+  <li><b>Decode envelope:</b> detect DAS encrypted Kinesis record vs. CloudWatch Logs gzipped <code>DATA_MESSAGE</code> vs. plain JSON.</li>
+  <li><b>Resolve &amp; cache DEK:</b> look up <code>key</code> in a module-scope Python dict keyed by <code>(resource_id, key)</code>; call <code>kms:Decrypt</code> with <code>EncryptionContext</code> (e.g., <code>aws:rds:dbc-id</code> for Aurora clusters) <i>only</i> on a cache miss.</li>
+  <li><b>Decrypt &amp; decompress:</b> decrypt via AWS Encryption SDK (<code>RawMasterKeyProvider</code>) and run <code>zlib.decompress(..., zlib.MAX_WBITS + 16)</code>; loop over <code>databaseActivityEventList</code> and skip heartbeat entries.</li>
+  <li><b>Normalize:</b> map engine-specific fields into the single canonical JSON schema (preserving engine extras losslessly in <code>raw_json</code>).</li>
+  <li><b>Evaluate stateless alerts inline:</b> apply approved exclusion/match rules cached ~60 s from DynamoDB; send matching events straight to <b>SIEM / Pager</b> (dedup key: <code>event_id</code>).</li>
+  <li><b>Pack &amp; write to Firehose:</b> concatenate normalized JSON objects (<code>{"a":1}{"b":1}</code>, <i>not</i> a JSON array <code>[...]</code>) targeting <b>≥100–400 KB</b> per Firehose record; call <code>PutRecordBatch</code> (max 500 records, 1,000 KiB/record before Base64, 4 MB/call); inspect <code>FailedPutCount</code> to retry only failed entries; route poison pills to the S3 failure store.</li>
+</ol>
+
+<p><b>Why Central Kinesis Stream is omitted by default:</b> adding a central Kinesis stream between the Collector Lambda and Firehose adds an extra hop and charges Kinesis ingestion/storage twice. Add it back only when you need (a) 2+ independent downstream consumers, (b) a stateful stream processor (e.g., Flink) for sliding time-window rules, or (c) unified multi-day stream replay (up to 365 days). If re-added, enable Enhanced Fan-Out (EFO) <i>only</i> on the alert consumer so archival backlogs never starve alerts.</p>
+
+<p><b>Stateless vs. stateful:</b> Because every audit event already carries <code>db_user</code>, <code>client_host</code>, and query context, session stitching is unnecessary. Single-event detections (<code>DROP</code>, <code>GRANT</code>, break-glass logins) run statelessly in the Collector Lambda; cross-event rules over time (e.g., "500k rows across 40 queries in 5 minutes") are delegated to the SIEM (or an optional Flink consumer later).</p>
+
+<h2>4. Cost &amp; Scale Trap Guardrails</h2>
+<div class="scroll">
+<table>
+<tr><th>#</th><th>Trap</th><th>What Happens</th><th>Built-in Guardrail in This Design</th></tr>
+<tr><td>1</td><td><b>Firehose 5 KB billing roundup</b></td><td>$0.029/GB ingest + $0.018/GB Parquet conversion billed in 5 KB increments per record on Direct PUT / KDS. Tiny ~500 B records get billed ~10×.</td><td>Concatenate multiple JSON objects per <code>PutRecordBatch</code> entry (≥100 KB target, ≤1,000 KiB max).</td></tr>
+<tr><td>2</td><td><b>Uncached KMS Decrypt</b></td><td>Calling <code>kms:Decrypt</code> per event explodes cost (tens of thousands $/mo at 5 MB/s) and adds latency.</td><td>Module-scope DEK cache keyed by <code>(resource_id, key)</code>; 1 rotated CMK ($3/mo cap + $0.03/10k calls).</td></tr>
+<tr><td>3</td><td><b>Collector self-logging loop</b></td><td>Logging every decrypted SQL event from Lambda recreates the CloudWatch Logs bill you just removed.</td><td>Set Collector Lambda log level to <code>WARN</code>/<code>ERROR</code> only; emit aggregate counts as custom metrics.</td></tr>
+<tr><td>4</td><td><b>1-to-1 Firehose sprawl &amp; DAS restarts</b></td><td>Default 50 Firehose/Region quota; stopping/restarting DAS creates a new Kinesis stream and leaves Firehose <code>Inoperable</code>.</td><td>One shared Firehose (or prod/non-prod split); automate per-DB Event Source Mapping wiring/replacement via Terraform or CloudTrail automation.</td></tr>
+<tr><td>5</td><td><b>Quiet-DB DAS fixed minimums</b></td><td>Paying ~$10.80/mo+ (Provisioned 1 shard) or $28.80/mo+ (On-Demand) per idle database.</td><td>Route low-volume DBs (&lt;~25–80 GB/mo) via CloudWatch Logs; enable DAS selectively for busy or compliance-critical DBs.</td></tr>
+<tr><td>6</td><td><b>Lambda over-invocation &amp; noisy neighbors</b></td><td>Default <code>BatchSize=100</code> fires 10× more calls on unbatched records; non-prod floods starve prod concurrency (1,000 default).</td><td>Set <code>BatchSize</code> 1,000–10,000 (≤6 MB payload), <code>MaximumBatchingWindowInSeconds</code> 0–1 s; split Collectors by Region and tier (prod vs non-prod).</td></tr>
+<tr><td>7</td><td><b>Glue / OpenX JSON &amp; schema drift</b></td><td>Undeclared fields silently dropped; bad timestamps fail conversion; Firehose misses Glue edits.</td><td>Lowercase column names, ISO 8601 string timestamps, <code>raw_json</code> catch-all string column, trigger Firehose refresh on Glue edits.</td></tr>
+</table>
+</div>
+
+<h2>5. Why Apache Parquet for Raw Storage (+ Canonical Schema Contract)</h2>
+<div class="scroll">
+<table>
+<tr><th>Dimension</th><th>Raw <code>csv.gz</code> (v1)</th><th>Raw Apache Parquet (v2)</th></tr>
+<tr><td>Scan bytes / Athena cost</td><td>Full-partition decompression &amp; scan</td><td><b>~80–90% lower</b> (column pruning + predicate pushdown)</td></tr>
+<tr><td>Splittability</td><td>No (gzip is non-splittable)</td><td><b>Yes</b> (row groups read in parallel)</td></tr>
+<tr><td>Compression</td><td>gzip</td><td><b>Snappy / ZSTD</b></td></tr>
+<tr><td>Multi-line SQL quoting bugs</td><td>Error-prone escaping/newlines</td><td><b>None</b> (typed binary columnar format)</td></tr>
+<tr><td>Lossless raw capture</td><td>Requires side column + careful escaping</td><td><b>Preserved via <code>raw_json</code> string column</b> inside Parquet</td></tr>
+<tr><td>Future engine compatibility</td><td>Basic text parsing</td><td><b>Native</b> in Athena, Spark, DuckDB, Snowflake external tables</td></tr>
+</table>
+</div>
+
+<h3>Canonical Parquet Schema</h3>
+<div class="scroll">
+<table>
+<tr><th>Column</th><th>Type</th><th>Notes</th></tr>
+<tr><td><code>event_id</code></td><td><code>string</code></td><td>SHA-256 of log/stream + native event ID (dedup key for Athena &amp; SIEM)</td></tr>
+<tr><td><code>event_time_utc</code></td><td><code>string</code></td><td>ISO 8601 UTC timestamp from the audit record (avoids Firehose type failures)</td></tr>
+<tr><td><code>source</code></td><td><code>string</code></td><td><code>rds</code>, <code>aurora</code>, <code>ec2</code>, or <code>onprem</code></td></tr>
+<tr><td><code>engine</code></td><td><code>string</code></td><td><code>oracle</code>, <code>sqlserver</code>, <code>postgres</code>, <code>mysql</code>, <code>mariadb</code>, or <code>db2</code></td></tr>
+<tr><td><code>db_instance</code></td><td><code>string</code></td><td>Database instance or cluster identifier</td></tr>
+<tr><td><code>db_user</code></td><td><code>string</code></td><td>Database user executing the statement</td></tr>
+<tr><td><code>client_host</code></td><td><code>string</code></td><td>Client IP or hostname</td></tr>
+<tr><td><code>connection_id</code></td><td><code>string</code></td><td>Session / connection / PID identifier</td></tr>
+<tr><td><code>query_id</code></td><td><code>string</code></td><td>Statement or query identifier when provided by the engine</td></tr>
+<tr><td><code>operation</code></td><td><code>string</code></td><td>Normalized verb (e.g., <code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>DDL</code>, <code>GRANT</code>)</td></tr>
+<tr><td><code>db_name</code></td><td><code>string</code></td><td>Target database or schema</td></tr>
+<tr><td><code>object_name</code></td><td><code>string</code></td><td>Target table/view/procedure when available</td></tr>
+<tr><td><code>return_code</code></td><td><code>int</code></td><td>Engine exit/error code (<code>0</code> on success)</td></tr>
+<tr><td><code>statement</code></td><td><code>string</code></td><td>SQL statement text, truncated to 8,000 chars (optionally literal-masked)</td></tr>
+<tr><td><code>raw_json</code></td><td><code>string</code></td><td>Full engine-specific extras preserved losslessly as JSON string</td></tr>
+<tr><td><code>ingest_ts</code></td><td><code>string</code></td><td>ISO 8601 UTC ingestion timestamp (lineage)</td></tr>
+<tr><td><code>log_group</code></td><td><code>string</code></td><td>Source CloudWatch log group or DAS stream name</td></tr>
+<tr><td><code>log_stream</code></td><td><code>string</code></td><td>Source log stream / shard identifier for replay lineage</td></tr>
+</table>
+</div>
+
+<h2>6. Athena Table (Parquet + Partition Projection)</h2>
+<pre><code>CREATE EXTERNAL TABLE audit_events (
+  event_id       string,
+  event_time_utc string,
+  source         string,
+  engine         string,
+  db_instance    string,
+  db_user        string,
+  client_host    string,
+  connection_id  string,
+  query_id       string,
+  operation      string,
+  db_name        string,
+  object_name    string,
+  return_code    int,
+  statement      string,
+  raw_json       string,
+  ingest_ts      string,
+  log_group      string,
+  log_stream     string
+)
+PARTITIONED BY (db string, dt string)
+STORED AS PARQUET
+LOCATION 's3://&lt;bucket&gt;/audit/'
+TBLPROPERTIES (
+  'parquet.compression' = 'SNAPPY', -- ZSTD also supported for smaller storage
+  'projection.enabled'  = 'true',
+  'projection.dt.type'  = 'date',
+  'projection.dt.format'= 'yyyy-MM-dd',
+  'projection.dt.range' = '2026-01-01,NOW',
+  'projection.db.type'  = 'injected',
+  'storage.location.template' = 's3://&lt;bucket&gt;/audit/db=${db}/dt=${dt}/'
+);
+
+-- Monthly report; dedup at-least-once deliveries at read time
+SELECT operation, db_user, count(*) AS cnt
+FROM (
+  SELECT DISTINCT event_id, operation, db_user
+  FROM audit_events
+  WHERE db = 'orders' AND dt BETWEEN '2026-12-01' AND '2026-12-31'
+)
+GROUP BY 1, 2;</code></pre>
+<p class="small-note">Firehose dynamic partitioning writes directly into <code>s3://&lt;bucket&gt;/audit/db=${db}/dt=${dt}/</code> using inline <code>jq</code>. No Glue crawler and no later CSV-to-Parquet <code>CTAS</code> compaction job are required.</p>
+
+<h2>7. Collector Lambda &amp; Alert Rules</h2>
+<pre><code>{
+  "alert_operations": ["DDL", "DROP", "ALTER", "CREATE", "GRANT", "INSERT", "UPDATE", "DELETE"],
+  "exclude_users": ["app_svc_orders", "rdsadmin", "monitoring"],
+  "exclude_databases": ["information_schema", "mysql"],
+  "exclude_objects_regex": ["^tmp_", "^batch_"]
+}</code></pre>
+
+<pre><code>import base64, json, zlib, boto3, logging
+import aws_encryption_sdk
+
+log = logging.getLogger()
+log.setLevel(logging.WARNING)  # Guardrail: never log decrypted SQL
+
+kms = boto3.client("kms")
+firehose = boto3.client("firehose")
+DEK_CACHE = {}                 # Module-scope: {(resource_id, enc_key_b64): plaintext_dek}
+
+def get_dek(resource_id, enc_key_b64):
+    ck = (resource_id, enc_key_b64)
+    if ck not in DEK_CACHE:
+        resp = kms.decrypt(
+            CiphertextBlob=base64.b64decode(enc_key_b64),
+            EncryptionContext={"aws:rds:dbc-id": resource_id}
+        )
+        DEK_CACHE[ck] = resp["Plaintext"]
+    return DEK_CACHE[ck]
+
+def pack_for_firehose(docs, target_bytes=120_000, max_bytes=950_000):
+    chunks, buf, size = [], [], 0
+    for d in docs:
+        s = json.dumps(d, separators=(",", ":"))
+        b = len(s.encode("utf-8"))
+        if buf and (size + b > max_bytes or size >= target_bytes):
+            chunks.append("".join(buf).encode("utf-8"))  # Concatenated JSON, NOT array
+            buf, size = [], 0
+        buf.append(s); size += b
+    if buf:
+        chunks.append("".join(buf).encode("utf-8"))
+    return chunks
+
+def handler(event, ctx):
+    r = get_cached_rules(ttl_sec=60)   # Fail-open to last cached rules on DynamoDB error
+    normalized, alerts = [], []
+    for rec in event["Records"]:
+        try:
+            raw = base64.b64decode(rec["kinesis"]["data"])
+            if is_das_envelope(raw):
+                env = json.loads(raw)
+                dek = get_dek(env["resourceId"], env["key"])
+                pt = decrypt_with_raw_key(base64.b64decode(env["databaseActivityEvents"]), dek)
+                payload = json.loads(zlib.decompress(pt, zlib.MAX_WBITS + 16))
+                for ev in payload.get("databaseActivityEventList", []):
+                    if ev.get("type") == "heartbeat": continue
+                    doc = normalize_das(ev, rec)
+                    normalized.append(doc)
+                    if match_rule(doc, r): alerts.append(doc)
+            else:
+                cw = json.loads(zlib.decompress(raw, zlib.MAX_WBITS + 16))
+                if cw.get("messageType") != "DATA_MESSAGE": continue
+                for ev in cw["logEvents"]:
+                    doc = normalize_cw(ev, cw)
+                    normalized.append(doc)
+                    if match_rule(doc, r): alerts.append(doc)
+        except Exception as err:
+            write_poison_pill_to_s3(rec, str(err))  # Do not stall shard
+
+    if alerts:
+        post_to_siem(alerts)  # dedup key: event_id; raise on outage so batch retries
+
+    if normalized:
+        entries = [{"Data": c} for c in pack_for_firehose(normalized)]
+        resp = firehose.put_record_batch(DeliveryStreamName=STREAM_NAME, Records=entries)
+        if resp.get("FailedPutCount", 0) > 0:
+            retry_only_failed(entries, resp["RequestResponses"])</code></pre>
+
+<ul>
+  <li><b>Event Source Mapping tuning:</b> <code>BatchSize</code> 1,000–10,000 (≤6 MB payload cap), <code>MaximumBatchingWindowInSeconds</code> 0–1 s, <code>ParallelizationFactor</code> 1–10 as needed, bisect on error, max 3 retries → write full failed events + reason to S3 failure store.</li>
+  <li><b>Logging &amp; reliability:</b> keep Collector Lambda logs at <code>WARN</code>/<code>ERROR</code> only; deduplicate on <code>event_id</code> at the SIEM (at-least-once delivery); fail open to last cached rules if DynamoDB is temporarily unreachable.</li>
+</ul>
+
+<h2>8. Cost &amp; Scaling Profile (5 MB/s ≈ 13 TB/month, <code>us-east-1</code>)</h2>
+<div class="scroll">
+<table>
+<tr><th>Path / Component</th><th>Monthly Estimate</th><th>Notes</th></tr>
+<tr><td><b>CloudWatch Logs</b> (Standard)</td><td><b>~$6,538</b></td><td>$0.50/GB ingest ($6,480) + ~15% compressed storage @ $0.03/GB-mo ($58). Vended-log tiers drop to $0.25 / $0.10 / $0.05/GB past 10 / 30 / 50 TB/mo.</td></tr>
+<tr><td><b>Provisioned DAS + KMS + Collector</b></td><td><b>~$172–$193</b></td><td>8 shards @ $0.015/hr + PUT units + 1 rotated CMK ($3/mo cap) + Arm64 Lambda (~10 req/s). <i>+$115/mo for 7d retention ($0.02/shard-hr); +$255/mo est. if EFO added on optional central stream.</i></td></tr>
+<tr><td><b>On-Demand DAS + KMS + Collector</b></td><td><b>~$1,660–$2,150</b></td><td>$0.04/stream-hr + $0.08/GB in + $0.04/GB out + ~30% Base64 bump + CMK + Collector Lambda.</td></tr>
+<tr><td><b>Firehose Direct PUT + Parquet</b></td><td><b>~$609</b></td><td>Packed ≥100 KB records ($0.029/GB + $0.018/GB). <i>+ dyn. partitioning fees.</i> Unpacked ~500 B records jump to <b>~$6,091/mo</b> due to 5 KB minimum billing.</td></tr>
+</table>
+</div>
+
+<div class="callout warn">
+  <b>Quiet-fleet trap (100 DBs × 10 GB/mo = 1 TB/mo):</b> CloudWatch Logs costs <b>~$505/mo</b> vs. Provisioned DAS <b>~$1,080+/mo</b> (idle 1-shard minimums) vs. On-Demand DAS <b>~$3,000+/mo</b>. Keep quiet DBs on CloudWatch Logs and enable DAS selectively.
+</div>
+
+<h3>Throughput &amp; Service Quotas</h3>
+<div class="scroll">
+<table>
+<tr><th>Component</th><th>Default Limit / Behavior</th><th>Notes</th></tr>
+<tr><td>Kinesis shard</td><td>1 MB/s or 1,000 rec/s write; 2 MB/s read</td><td>EFO grants dedicated 2 MB/s per registered consumer (~70 ms push latency)</td></tr>
+<tr><td>Firehose Direct PUT</td><td>5 MB/s, 5,000 rec/s, 2,000 req/s</td><td>Raisable via AWS Support quota increase, or split <code>prod</code> / <code>non-prod</code></td></tr>
+<tr><td><code>PutRecordBatch</code></td><td>500 records, 1,000 KiB/rec, 4 MB/call</td><td>Pack concatenated JSON to stay well clear of 5 KB billing roundup</td></tr>
+<tr><td>Lambda ESM</td><td>6 MB payload cap; 1,000 default concurrency</td><td>Split Collectors by Region and tier for blast-radius isolation</td></tr>
+</table>
+</div>
+
+<h3>Why 5 MB/s is ~10 req/s on Lambda (Double Batching)</h3>
+<p>With DAS, batching occurs twice: AWS already packs multiple SQL events inside each record's <code>databaseActivityEventList</code>, and Lambda's Event Source Mapping pulls multiple Kinesis records together per call. Holding 5 MB/s constant (Arm64, 1 GB RAM, 30-day month):</p>
+<div class="scroll">
+<table>
+<tr><th>Invocation Rate (approx. batch)</th><th>Monthly Invokes</th><th>Est. Total Lambda/mo</th></tr>
+<tr><td><b>~10 req/s</b> (~500 KB batch)</td><td>~25.9M</td><td><b>~$74</b></td></tr>
+<tr><td><b>~100 req/s</b> (~50 KB batch)</td><td>~259.2M</td><td><b>~$121–$190</b></td></tr>
+<tr><td><b>~1,000 req/s</b> (~5 KB batch)</td><td>~2,592M</td><td><b>&gt;$587+</b> (overhead-bound)</td></tr>
+</table>
+</div>
+
+<h2>9. Resilience</h2>
+<div class="scroll">
+<table>
+<tr><th>Failure Mode</th><th>Mitigation</th></tr>
+<tr><td>Firehose / Parquet write failure</td><td>Failed conversions land in S3 <code>errors/</code>; Collector retries only failed <code>PutRecordBatch</code> entries.</td></tr>
+<tr><td>Poison pill / decrypt failure</td><td>Unparseable records route to S3 failure store with reason; shard processing continues without stalling.</td></tr>
+<tr><td>Alert / SIEM outage</td><td>Retries (bisect on error, max 3), then full failed events go to S3 failure store. Reporting path is unaffected.</td></tr>
+<tr><td>DAS stop / restart</td><td>AWS replaces the underlying Kinesis stream; IaC / CloudTrail event automation re-wires the Event Source Mapping automatically.</td></tr>
+<tr><td>Collector Lambda crash / throttle</td><td>Split prod vs. non-prod Collectors; bisect on error; pointer-only fallback destination for hard crashes.</td></tr>
+<tr><td>Stream hot shard</td><td>Wide salted partition key (<code>&lt;db&gt;#&lt;0..255&gt;</code> rotated per batch) or random UUID on direct Kinesis writers.</td></tr>
+<tr><td>DynamoDB config outage</td><td>Collector keeps last cached rules (~60 s TTL) and raises an alarm.</td></tr>
+<tr><td>Duplicates</td><td>At-least-once delivery; dedup on <code>event_id</code> in Athena and at the SIEM.</td></tr>
+<tr><td>Tampering / deletion</td><td>S3 versioning, Object Lock, KMS CMK, CloudTrail data events, and <code>RDS_DAS_PROTECTION_POLICY</code>.</td></tr>
+</table>
+</div>
+
+<h2>10. Monitoring</h2>
+<ul>
+  <li><b>Stream &amp; delivery:</b> DAS/Kinesis iterator age and <code>Read/WriteThrottleEvents</code>; Firehose <code>DeliveryToS3.DataFreshness</code> and Parquet conversion errors.</li>
+  <li><b>Collector &amp; billing guardrails:</b> Lambda errors, throttles, invocation rate, DEK cache miss rate, and <b>Firehose average record size</b> (alarm if &lt;50 KB to catch the 5 KB billing trap immediately).</li>
+  <li><b>Integrity &amp; failures:</b> S3 failure store object count and oldest age; hourly source-to-S3 row count reconciliation; 15-minute synthetic DDL heartbeat verified in both SIEM and S3.</li>
+</ul>
+
+<h2>11. Replay</h2>
+<ol>
+  <li><b>Within 24 hours</b> (or up to 7–365 days if extended on DAS streams / optional central Kinesis): reset consumer position on the stream.</li>
+  <li><b>Older (primary path):</b> the S3 raw Parquet data lake already retains full history (including <code>raw_json</code>) with Object Lock—replay directly via Athena, batch job, or re-run rules. <code>CreateExportTask</code> is only needed for fallback CloudWatch-sourced DBs.</li>
+  <li>Deduplicating on <code>event_id</code> makes all replays safe.</li>
+</ol>
+
+<h2>12. Security and Trade-offs</h2>
+<ul>
+  <li>Least privilege per hop; KMS CMK key policy scoped to DAS, Collector, and S3; module-scope DEK caching avoids excessive KMS API calls.</li>
+  <li>Optional masking of sensitive SQL literals before storing <code>statement</code>; restrict Athena access with dedicated workgroups and Lake Formation.</li>
+  <li>On self-managed EC2/on-prem hosts, ship logs off-host rapidly and restrict DBA permissions so auditing and agents cannot be stopped.</li>
+  <li><b>Trade-off:</b> hybrid routing adds a thin collector and per-engine normalization, but eliminates CloudWatch Logs cost walls while keeping alerting fast and raw storage query-efficient.</li>
+</ul>
+
+<h2>13. Databases on EC2 or On-Prem</h2>
+<ul>
+  <li><b>Primary path — Fluent Bit / Vector:</b> tail local audit files, enable <b>disk buffering</b> for outages, dual-trigger micro-batch (250–500 KB compressed <i>or</i> 250 ms–1 s max wait), emit canonical JSON at the edge, and write directly to <b>Firehose Direct PUT</b> (or optional Central Kinesis with wide salt <code>&lt;db&gt;#&lt;0..255&gt;</code> / UUID).</li>
+  <li><b>Secondary path — CloudWatch agent:</b> retain only for very low-volume hosts where CloudWatch ingestion cost is negligible.</li>
+  <li>Sync clocks (NTP, UTC), protect agent config from DBAs being audited, and monitor last-event heartbeats.</li>
+</ul>
+
+<h2>14. Reporting Exclusions (Separate from Alert Exclusions)</h2>
+<div class="scroll">
+<table>
+<tr><th></th><th>Alert Exclusions</th><th>Reporting Exclusions</th></tr>
+<tr><td>Purpose</td><td>Cut noise and SIEM cost</td><td>Keep compliance reports relevant (e.g., drop service-account reads from SOX)</td></tr>
+<tr><td>Applied where</td><td>Collector Lambda, inline in real time</td><td>Athena view <code>audit_events_reportable</code> over Parquet</td></tr>
+<tr><td>Stored in</td><td>DynamoDB (managed in Admin UI)</td><td>Versioned JSON in Git or S3, with effective dates</td></tr>
+<tr><td>Effect on S3 data</td><td>None</td><td>None; full raw Parquet trail remains untouched</td></tr>
+</table>
+</div>
+<p>Never drop evidence at write time. Every report records the reporting rule-set version, approver, and excluded-event counts per rule so past reports remain reproducible.</p>
+
+<h2>15. Admin UI, API &amp; Reports</h2>
+<ul>
+  <li><b>Control plane:</b> one full-stack container on ECS Fargate behind an ALB with WAF and Cognito SSO/MFA. Manages sources, alert/reporting exclusion rules (with separation of duties: viewer, rule author, approver, admin), pipeline health, and failures.</li>
+  <li><b>Failures page:</b> inspects the single S3 failure store (Collector poison pills/failed batches + Firehose <code>errors/</code>), supporting <b>redrive</b> or role-restricted <b>discard</b> with reason and audit log.</li>
+  <li><b>Reports:</b> parameterized templates and scheduled jobs (EventBridge Scheduler) run against Athena <code>audit_events_reportable</code>. SES sends login-gated links only (never raw data). Users download Parquet, CSV, or PDF from the UI.</li>
+  <li><b>Two retention classes in S3 Reports bucket:</b> <i>Evidence reports</i> (Object Lock compliance mode) vs. <i>Ad-hoc results</i> (short lifecycle expiry).</li>
+</ul>
+
+<h2>16. Hosting the Admin UI and Config Store</h2>
+<div class="scroll">
+<table>
+<tr><th>Part</th><th>Recommended</th><th>Notes</th></tr>
+<tr><td>Admin app (UI + API)</td><td>ECS Fargate + ALB + AWS WAF + ACM</td><td>≥2 tasks across AZs; internal or WAF-gated public ALB.</td></tr>
+<tr><td>Sign-in</td><td>Cognito federated to IdP (SAML/OIDC)</td><td>MFA from IdP; role claims map to viewer/author/approver/admin.</td></tr>
+<tr><td>Heavy jobs</td><td>Separate Fargate tasks / Step Functions</td><td>Large PDF/Parquet exports stay off web tasks.</td></tr>
+<tr><td>Config store</td><td>DynamoDB (on-demand, KMS CMK, PITR)</td><td>Versioned rules; conditional writes prevent approval races.</td></tr>
+<tr><td>Admin history</td><td>DynamoDB Streams → S3 Object Lock</td><td>Append-only record of who changed what.</td></tr>
+<tr><td>Deployment</td><td>CDK / CloudFormation per account</td><td>Separate data-plane and control-plane stacks for independent upgrades.</td></tr>
+</table>
+</div>
+
+<h2>17. Architecture Decision Records (ADR-1 through ADR-33)</h2>
+<div class="filters" role="group" aria-label="Filter ADRs by status">
+  <button type="button" class="chip active" data-filter="all">All (33)</button>
+  <button type="button" class="chip" data-filter="accepted">Accepted</button>
+  <button type="button" class="chip" data-filter="amended">Amended</button>
+  <button type="button" class="chip" data-filter="superseded">Superseded</button>
+</div>
+<div class="scroll">
+<table id="adrTable">
+<thead>
+<tr><th>ID</th><th>Status</th><th>Decision</th><th>Why</th><th>Trade-off</th></tr>
+</thead>
+<tbody>
+<tr data-status="accepted"><td>ADR-1</td><td><span class="badge b-accepted">Accepted</span></td><td>Drop Snowflake; use S3 + Glue + Athena for reporting.</td><td>Monthly/ad-hoc reports need no warehouse load step; pay per scan.</td><td>Slower for high-concurrency interactive dashboards.</td></tr>
+<tr data-status="amended"><td>ADR-2</td><td><span class="badge b-amended">Amended</span></td><td>Keep a Kinesis stream and split to two consumers. <i>(Amended by ADR-25.)</i></td><td>Replay buffer, independent failure isolation, avoids 2-filter limit.</td><td>Replaced as default by direct Collector fan-in; central stream now optional.</td></tr>
+<tr data-status="amended"><td>ADR-3</td><td><span class="badge b-amended">Amended</span></td><td>Use Firehose for the reporting path only. <i>(Amended by ADR-26.)</i></td><td>Managed buffering, dynamic partitioning, retries, and <code>errors/</code>.</td><td>Buffering delay is fine for reports; never used on the alert path.</td></tr>
+<tr data-status="superseded"><td>ADR-4</td><td><span class="badge b-superseded">Superseded</span></td><td>Alerting via Lambda reading stream with rules in SSM. <i>(Superseded by ADR-17, ADR-27.)</i></td><td>Mandatory exclusions and low latency without redeploy.</td><td>Moved rules to DynamoDB and alerting inline into Collector Lambda.</td></tr>
+<tr data-status="accepted"><td>ADR-5</td><td><span class="badge b-accepted">Accepted</span></td><td>S3 keeps the full audit trail; SIEM receives filtered matches only.</td><td>Cuts SIEM cost and noise; full trail remains queryable.</td><td>Alerts rely on rule correctness.</td></tr>
+<tr data-status="accepted"><td>ADR-6</td><td><span class="badge b-accepted">Accepted</span></td><td>Keep a <code>raw_json</code> column beside common typed columns.</td><td>Fast typed queries while preserving engine-specific fields losslessly.</td><td>Extra fields require JSON functions in Athena.</td></tr>
+<tr data-status="accepted"><td>ADR-7</td><td><span class="badge b-accepted">Accepted</span></td><td>Faster access = scheduled/on-demand Athena queries.</td><td>Alerts already reach SIEM in seconds.</td><td>Not ideal for dozens of concurrent BI users.</td></tr>
+<tr data-status="accepted"><td>ADR-8</td><td><span class="badge b-accepted">Accepted</span></td><td>Non-RDS sources use a shipper with a common envelope.</td><td>Unified pipeline for RDS, EC2, and on-prem.</td><td>Per-engine parsers and host agent monitoring.</td></tr>
+<tr data-status="superseded"><td>ADR-9</td><td><span class="badge b-superseded">Superseded</span></td><td>Support CloudWatch agent, Fluent Bit, and Vector. <i>(Superseded by ADR-12.)</i></td><td>Early multi-collector design.</td><td>Later refined by ADR-12, ADR-14, and ADR-24.</td></tr>
+<tr data-status="accepted"><td>ADR-10</td><td><span class="badge b-accepted">Accepted</span></td><td>Self-deployable into the customer's own AWS account.</td><td>SOX evidence stays customer-owned, reducing vendor liability.</td><td>Per-customer upgrade and support tooling.</td></tr>
+<tr data-status="accepted"><td>ADR-11</td><td><span class="badge b-accepted">Accepted</span></td><td>Reporting exclusions separate from alert exclusions, applied via Athena view.</td><td>Evidence never dropped; reports reproducible per effective date.</td><td>Queries scan excluded rows unless filtered/partitioned.</td></tr>
+<tr data-status="amended"><td>ADR-12</td><td><span class="badge b-amended">Amended</span></td><td>Standardize on CloudWatch agent. <i>(Amended by ADR-14, ADR-24.)</i></td><td>Single envelope and agent.</td><td>Too expensive at high volume; Fluent Bit/Vector preferred in v2.</td></tr>
+<tr data-status="accepted"><td>ADR-13</td><td><span class="badge b-accepted">Accepted</span></td><td>Admin UI and API for sources, rules, reports, and health with SSO and audit trail.</td><td>Controlled, auditable rule changes without code deploys.</td><td>Extra control-plane app to secure and patch.</td></tr>
+<tr data-status="amended"><td>ADR-14</td><td><span class="badge b-amended">Amended</span></td><td>Keep all three collectors with disk buffering. <i>(Amended by ADR-24.)</i></td><td>Flexibility where CloudWatch cost or agent fit is poor.</td><td>v2 sets Fluent Bit/Vector as primary for EC2/on-prem.</td></tr>
+<tr data-status="accepted"><td>ADR-15</td><td><span class="badge b-accepted">Accepted</span></td><td>Query, schedule, and view reports only in Admin UI; email carries login-gated link.</td><td>Sensitive evidence never leaves in email; checksummed metadata.</td><td>UI/API must enforce query guardrails and large downloads.</td></tr>
+<tr data-status="accepted"><td>ADR-16</td><td><span class="badge b-accepted">Accepted</span></td><td>Two S3 reports retention classes: evidence (Object Lock) and ad-hoc (expiry).</td><td>Tamper-proof SOX retention without ad-hoc clutter.</td><td>Locked reports cannot be deleted early.</td></tr>
+<tr data-status="accepted"><td>ADR-17</td><td><span class="badge b-accepted">Accepted</span></td><td>Remove SSM; Admin UI + DynamoDB is the single control plane for rules.</td><td>One auditable store; Lambda caches ~60 s.</td><td>Fail-open cache needed for DynamoDB outages.</td></tr>
+<tr data-status="accepted"><td>ADR-18</td><td><span class="badge b-accepted">Accepted</span></td><td>Report service is part of the Admin UI and API.</td><td>Simpler deployment and unified RBAC/audit.</td><td>Heavy exports offload to separate Fargate tasks.</td></tr>
+<tr data-status="superseded"><td>ADR-19</td><td><span class="badge b-superseded">Superseded</span></td><td>Host UI as static SPA on S3 + CloudFront + API Gateway/Lambda. <i>(Superseded by ADR-23.)</i></td><td>Low idle cost serverless option.</td><td>Awkward for sessions, streaming downloads, and long jobs.</td></tr>
+<tr data-status="amended"><td>ADR-20</td><td><span class="badge b-amended">Amended</span></td><td>Keep alert consumer as separate Lambda in same repo/stack. <i>(Amended by ADR-27.)</i></td><td>Alerts survive UI outages; smaller attack surface.</td><td>Consolidated with decrypt/normalize in Collector Lambda.</td></tr>
+<tr data-status="superseded"><td>ADR-21</td><td><span class="badge b-superseded">Superseded</span></td><td>SQS DLQ + Firehose <code>errors/</code> surfaced in Admin UI. <i>(Superseded by ADR-22.)</i></td><td>Console-free failure triage.</td><td>SQS held pointers only, expiring with 7d stream retention.</td></tr>
+<tr data-status="accepted"><td>ADR-22</td><td><span class="badge b-accepted">Accepted</span></td><td>Replace SQS DLQ with unified S3 failure store (full events + reason + <code>errors/</code>).</td><td>No 7d expiry; supports Object Lock and Athena queries.</td><td>Must raise on S3 write error; crash fallback is pointer-only.</td></tr>
+<tr data-status="accepted"><td>ADR-23</td><td><span class="badge b-accepted">Accepted</span></td><td>Host Admin app as one full-stack container on ECS Fargate + ALB + WAF + Cognito.</td><td>Clean fit for SSR, long downloads, private/public ALB, no host patching.</td><td>Always-on baseline cost (≥2 tasks) and image patching.</td></tr>
+<tr data-status="accepted"><td>ADR-24</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Hybrid ingest routing:</b> DAS for busy/compliance supported DBs, Fluent Bit/Vector for EC2/on-prem, CloudWatch fallback for quiet (&lt;~25–80 GB/mo) or unsupported RDS engines.</td><td>Cuts ingest cost ~65%–98% on busy DBs without overpaying fixed shard fees on idle DBs.</td><td>Three ingest paths converging on one canonical schema.</td></tr>
+<tr data-status="accepted"><td>ADR-25</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Shared Collector Lambda fan-in &amp; skip Central Kinesis stream by default.</b></td><td>Avoids 1-to-1 Firehose sprawl (50/Region quota), DAS restart breakage, and double Kinesis billing.</td><td>Add Central Kinesis back only for 2+ consumers, Flink, or multi-day unified replay.</td></tr>
+<tr data-status="accepted"><td>ADR-26</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Raw Apache Parquet in S3</b> via Firehose native conversion (drop CSV transform Lambda &amp; <code>csv.gz</code>).</td><td>~80–90% lower Athena scans, splittable, Snappy/ZSTD, eliminates 6 MB Lambda transform ceiling.</td><td>Requires strict Glue schema matching before Firehose write.</td></tr>
+<tr data-status="accepted"><td>ADR-27</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Decrypt, normalize, filter heartbeats, and evaluate stateless alerts inside Collector Lambda</b> (split by Region/tier).</td><td>Single decrypt pass; blasts isolated between prod and non-prod; lower latency.</td><td>More responsibility inside one Lambda codebase.</td></tr>
+<tr data-status="accepted"><td>ADR-28</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Firehose Direct PUT payload packing</b> (≥100 KB concatenated JSON objects per record, not arrays).</td><td>Avoids Firehose's 5 KB minimum billing roundup that inflates cost ~10× on ~500 B records.</td><td>Small packing helper + monitoring alert if avg record &lt;50 KB.</td></tr>
+<tr data-status="accepted"><td>ADR-29</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Module-scope KMS DEK caching</b> keyed by <code>(resource_id, key)</code> + <code>WARN/ERROR</code>-only Collector logging.</td><td>Eliminates per-event KMS charges and prevents recreating CloudWatch Logs bills via self-logging.</td><td>Reduced debug verbosity on normal happy-path events.</td></tr>
+<tr data-status="accepted"><td>ADR-30</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Stateless alerting default</b> (self-contained events); defer cross-event correlation to SIEM / optional Flink.</td><td>Events already include <code>db_user</code> and <code>client_host</code>; no DynamoDB session lookup storm.</td><td>Sliding-window volumetric rules rely on SIEM or future Flink.</td></tr>
+<tr data-status="accepted"><td>ADR-31</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Kinesis ESM tuning</b> (<code>BatchSize</code> 1,000–10,000, window 0–1 s, <code>ParallelizationFactor</code> 1–10) + automated DAS restart ESM re-wiring.</td><td>Keeps Collector invocations low (~10 req/s at 5 MB/s) and prevents silent breakage on DAS restarts.</td><td>Requires Terraform/CloudTrail automation for ESM lifecycle.</td></tr>
+<tr data-status="accepted"><td>ADR-32</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Wide salted partition key</b> (<code>&lt;db&gt;#&lt;0..255&gt;</code> rotated per batch) or random UUID + dual-trigger micro-batching (250–500 KB or 250 ms–1 s).</td><td>Eliminates MD5 hot-shard skew while preserving near-real-time alert latency.</td><td>Strict shard-level ordering traded for horizontal throughput.</td></tr>
+<tr data-status="accepted"><td>ADR-33</td><td><span class="badge b-accepted">Accepted</span></td><td><b>Canonical Parquet schema contract</b> (lowercase columns, ISO 8601 string timestamps, <code>raw_json</code> catch-all, Firehose refresh on Glue edits).</td><td>Prevents OpenX JSON case/type failures and undeclared field drops.</td><td>Schema evolution needs coordinated Glue + Firehose refresh.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>18. Open Questions</h2>
+<ul>
+  <li>Exact fleet inventory by engine and monthly GB/DB (determines DAS vs. CloudWatch Logs fallback split against the ~25–80 GB/mo break-even).</li>
+  <li>Verify on one active RDS/Aurora instance which Kinesis capacity mode and shard count AWS provisions for its managed <code>aws-rds-das-*</code> stream in the target Region.</li>
+  <li>Confirm peak combined fleet throughput to schedule a Firehose Direct PUT quota increase above 5 MB/s (or plan prod/non-prod split).</li>
+  <li>Check Cost Explorer to confirm whether current CloudWatch RDS logs bill at $0.50/GB custom rate or tiered vended-log rates (dropping to $0.05/GB past 50 TB/mo).</li>
+  <li>Finalize SOX Object Lock retention period, target SIEM/pager integration (dedup on <code>event_id</code>), and multi-account SOC 1 / SOC 2 deployment boundaries.</li>
+</ul>
+</main>
+
+<script>
+(function(){
+  // 1. Theme toggle (Auto -> Light -> Dark -> Auto)
+  const root = document.documentElement;
+  const btn = document.getElementById('themeToggle');
+  const modes = ['auto', 'light', 'dark'];
+  let idx = 0;
+  try {
+    const saved = localStorage.getItem('dam_theme');
+    if (saved && modes.includes(saved)) {
+      idx = modes.indexOf(saved);
+      if (saved !== 'auto') root.setAttribute('data-theme', saved);
+    }
+  } catch (e) {}
+  function updateBtn() {
+    const m = modes[idx];
+    btn.textContent = 'Theme: ' + m.charAt(0).toUpperCase() + m.slice(1);
+  }
+  updateBtn();
+  btn.addEventListener('click', function () {
+    idx = (idx + 1) % modes.length;
+    const m = modes[idx];
+    if (m === 'auto') root.removeAttribute('data-theme');
+    else root.setAttribute('data-theme', m);
+    try { localStorage.setItem('dam_theme', m); } catch (e) {}
+    updateBtn();
+  });
+
+  // 2. ADR status filter chips
+  const chips = document.querySelectorAll('.chip[data-filter]');
+  const rows = document.querySelectorAll('#adrTable tbody tr');
+  chips.forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      const f = chip.getAttribute('data-filter');
+      chips.forEach(function (c) { c.classList.remove('active'); });
+      chip.classList.add('active');
+      rows.forEach(function (row) {
+        const st = row.getAttribute('data-status');
+        if (f === 'all' || st === f) row.classList.remove('hidden-row');
+        else row.classList.add('hidden-row');
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>
